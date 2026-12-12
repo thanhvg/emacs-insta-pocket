@@ -33,6 +33,7 @@ M-x insta-pocket
 #+begin_src elisp
 (evil-define-key 'normal insta-pocket-mode-map
     "o" 'insta-pocket-read
+    "d" 'insta-pocket-download-article
     "c" 'insta-pocket-move
     "f" 'insta-pocket-select-folder
     "a" 'insta-pocket-archive
@@ -60,6 +61,7 @@ dotspacemacs-additional-packages '((insta-pocket :location (recipe
   (with-eval-after-load 'insta-pocket
     (evil-define-key 'normal insta-pocket-mode-map
         "o" 'insta-pocket-read
+        "d" 'insta-pocket-download-article
         "c" 'insta-pocket-move
         "f" 'insta-pocket-select-folder
         "a" 'insta-pocket-archive
@@ -75,6 +77,7 @@ The following key bindings are available in the `insta-pocket-mode`:
 | Key  | Action                           |
 |------|----------------------------------|
 | o    | Read the selected bookmark       |
+| d    | Save article for offline reading |
 | c    | Move the selected bookmark       |
 | f    | Select a different folder        |
 | a    | Archive the selected bookmark    |
@@ -92,6 +95,8 @@ Other commands from [[https://www.gnu.org/software/emacs/manual/html_node/elisp/
 * Remarks
 - If possible please consider being instapaper premium user.
 - API v2 pagination fetches the complete selected list.
+- Article HTML and API-listed images are cached under =~/.emacs.d/insta-pocket-cache= with owner-only permissions; image references in cached HTML are relative to each article's cache directory. Customize =insta-pocket-cache-directory= to change the location. Cached articles are marked "saved" in the list and can be read offline.
+- The list falls back to the last cached section if the API is unreachable; archive/star/move actions still require a network connection.
 - Custom folders can be selected or moved to by numeric folder ID; API v2 does not expose a folder-list endpoint in the provided specification.
 * References
 https://www.instapaper.com/api

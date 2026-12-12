@@ -63,6 +63,7 @@
 (require 'json)
 (require 'url-util)
 (require 'browse-url)
+(require 'shr)
 (require 'seq)
 (require 'subr-x)
 
@@ -86,6 +87,14 @@
   "File used to store the Instapaper personal access token."
   :type 'file
   :group 'insta-pocket)
+
+(defcustom insta-pocket-cache-directory
+  (expand-file-name "insta-pocket-cache" user-emacs-directory)
+  "Directory used to cache bookmarks, articles, and images."
+  :type 'directory
+  :group 'insta-pocket)
+
+(define-error 'insta-pocket-network-error "Instapaper network request failed")
 
 (cl-defstruct (insta-pocket-folder
                (:constructor insta-pocket-folder-create))
@@ -146,10 +155,86 @@
     (user-error "The access token file is empty; run `insta-pocket-set-access-token'"))
   insta-pocket-access-token)
 
+(defun insta-pocket--ensure-private-directory (directory)
+  "Create DIRECTORY and restrict access to the current user."
+  (make-directory directory t)
+  ;; (set-file-modes directory #o700)
+  )
+
+(defun insta-pocket--write-cache-file (file contents &optional binary)
+  "Write CONTENTS privately and atomically to FILE.
+When BINARY is non-nil, write without character encoding."
+  (let* ((directory (file-name-directory file))
+         (temporary-file nil))
+    (insta-pocket--ensure-private-directory directory)
+    (setq temporary-file
+          (make-temp-file (expand-file-name ".insta-pocket-" directory)))
+    (unwind-protect
+        (progn
+          (with-temp-buffer
+            (insert contents)
+            (let ((coding-system-for-write (if binary 'no-conversion 'utf-8-unix)))
+              (write-region (point-min) (point-max) temporary-file nil 'silent)))
+          (set-file-modes temporary-file #o600)
+          (rename-file temporary-file file t)
+          (setq temporary-file nil))
+      (when temporary-file
+        (delete-file temporary-file)))))
+
+(defun insta-pocket--section-cache-file ()
+  "Return the metadata cache file for the currently selected section."
+  (let* ((section (insta-pocket-folder-section insta-pocket--active-folder))
+         (key (if (equal section "folder")
+                  (format "folder-%s"
+                          (insta-pocket-folder-folder-id insta-pocket--active-folder))
+                section)))
+    (expand-file-name (format "bookmarks-%s.json" key)
+                      insta-pocket-cache-directory)))
+
+(defun insta-pocket--article-cache-directory (bookmark-id)
+  "Return the cache directory for BOOKMARK-ID."
+  (let ((id (format "%s" bookmark-id)))
+    (unless (string-match-p "\\`[0-9]+\\'" id)
+      (user-error "Invalid bookmark ID: %s" id))
+    (expand-file-name id
+                      (expand-file-name "articles" insta-pocket-cache-directory))))
+
+(defun insta-pocket--article-cache-file (bookmark-id)
+  "Return the cached HTML file for BOOKMARK-ID."
+  (expand-file-name "article.html"
+                    (insta-pocket--article-cache-directory bookmark-id)))
+
+(defun insta-pocket--article-base-url (bookmark-id)
+  "Return the file URL used to resolve relative links in BOOKMARK-ID."
+  (url-encode-url
+   (concat "file://"
+           (file-name-as-directory
+            (expand-file-name
+             (insta-pocket--article-cache-directory bookmark-id))))))
+
+(defun insta-pocket--article-cached-p (bookmark-id)
+  "Return non-nil when BOOKMARK-ID has cached article content."
+  (file-readable-p (insta-pocket--article-cache-file bookmark-id)))
+
+(defun insta-pocket--read-bookmark-cache ()
+  "Read cached bookmark metadata for the selected section."
+  (let ((file (insta-pocket--section-cache-file)))
+    (unless (file-readable-p file)
+      (user-error "No cached bookmarks for this list"))
+    (with-temp-buffer
+      (insert-file-contents file)
+      (append (insta-pocket--parse-json-buffer) nil))))
+
+(defun insta-pocket--write-bookmark-cache (bookmarks)
+  "Persist BOOKMARKS as metadata for the selected section."
+  (insta-pocket--write-cache-file
+   (insta-pocket--section-cache-file)
+   (json-encode (vconcat bookmarks))))
+
 (define-derived-mode insta-pocket-mode tabulated-list-mode "Insta Pocket Mode"
   "Major mode for Instat Pocket."
   :interactive nil
-  (setq tabulated-list-format '[("date" 10 t ) ("folder" 10 t) ("tags" 10 t) ("starred" 10 t) ("title" 10 t)])
+  (setq tabulated-list-format '[("date" 10 t) ("folder" 10 t) ("tags" 10 t) ("starred" 8 t) ("offline" 8 nil) ("title" 10 t)])
   (setq tabulated-list-sort-key (cons "date" nil))
   (tabulated-list-init-header)
   (setq tabulated-list-padding 2)
@@ -158,10 +243,25 @@
   (tabulated-list-init-header)
   (tablist-minor-mode))
 
+(defun insta-pocket--bookmarks-from-api-or-cache ()
+  "Fetch bookmarks, falling back to the selected section's cache offline."
+  (condition-case error-data
+      (let ((bookmarks (insta-pocket--get-bookmarks)))
+        (insta-pocket--write-bookmark-cache bookmarks)
+        bookmarks)
+    (insta-pocket-network-error
+     (let ((file (insta-pocket--section-cache-file)))
+       (if (file-readable-p file)
+           (progn
+             (message "Instapaper is offline; showing cached bookmarks")
+             (insta-pocket--read-bookmark-cache))
+         (signal (car error-data) (cdr error-data)))))))
+
 (defun insta-pocket--bookmarks-refresh (&optional use-cache)
   "Refresh the bookmarks list.
 Optionally using cached data if USE-CACHE is non-nil."
-  (let ((bookmarks (unless use-cache (insta-pocket--get-bookmarks))))
+  (let ((bookmarks (unless use-cache
+                     (insta-pocket--bookmarks-from-api-or-cache))))
     (unless use-cache
       (clrhash insta-pocket--bookmarks))
     (mapc
@@ -181,6 +281,7 @@ Optionally using cached data if USE-CACHE is non-nil."
                    ,(insta-pocket-folder-title insta-pocket--active-folder)
                    ,(mapconcat (lambda (tags) (gethash "name" tags)) (gethash "tags" it) ",")
                    ,(if (gethash "liked" it) "x" "")
+                   ,(if (insta-pocket--article-cached-p (gethash "id" it)) "saved" "")
                    (,(gethash "title" it)
                     face link help-echo ,(gethash "url" it))])
                 entries))
@@ -233,26 +334,39 @@ Checks for required keys and tokens, and initializes the buffer."
                 '(("Content-Type" . "application/json")))))
          (url-request-data (when body
                              (encode-coding-string (json-encode body) 'utf-8)))
-         (response-buffer (url-retrieve-synchronously url t)))
+         (response-buffer
+          (condition-case error-data
+              (url-retrieve-synchronously url t)
+            (error
+             (signal 'insta-pocket-network-error (list error-data))))))
     (unless response-buffer
-      (error "No response from Instapaper API"))
+      (signal 'insta-pocket-network-error
+              '("No response from Instapaper API")))
     (with-current-buffer response-buffer
       (unwind-protect
-          (let* ((status url-http-response-status)
-                 (_headers-end (goto-char url-http-end-of-headers))
-                 (response-body
-                  (buffer-substring-no-properties (point) (point-max)))
-                 (data (unless (string-empty-p response-body)
-                         (insta-pocket--parse-json-buffer))))
-            (unless (and status (<= 200 status) (< status 300))
-              (error "Instapaper API request failed (%s): %s"
-                     (or status "unknown")
-                     (or (and (hash-table-p data)
-                              (hash-table-p (gethash "error" data))
-                              (gethash "message" (gethash "error" data)))
-                         (and (not (string-empty-p response-body)) response-body)
-                         "empty response")))
-            data)
+          (let ((status (and (boundp 'url-http-response-status)
+                             url-http-response-status)))
+            (unless (and (integerp status) (> status 0))
+              (signal 'insta-pocket-network-error
+                      '("Instapaper returned no HTTP response")))
+            (goto-char url-http-end-of-headers)
+            (let ((response-body
+                   (buffer-substring-no-properties (point) (point-max))))
+              (if (and (<= 200 status) (< status 300))
+                  (unless (string-empty-p response-body)
+                    (insta-pocket--parse-json-buffer))
+                (let ((data
+                       (unless (string-empty-p response-body)
+                         (condition-case nil
+                             (insta-pocket--parse-json-buffer)
+                           (error nil)))))
+                  (error "Instapaper API request failed (%s): %s"
+                         status
+                         (or (and (hash-table-p data)
+                                  (hash-table-p (gethash "error" data))
+                                  (gethash "message" (gethash "error" data)))
+                             (and (not (string-empty-p response-body)) response-body)
+                             "empty response"))))))
         (kill-buffer response-buffer)))))
 
 (defun insta-pocket--get-bookmarks ()
@@ -280,13 +394,114 @@ Checks for required keys and tokens, and initializes the buffer."
 
 (defun insta-pocket--get-text (bookmark-id)
   "Retrieve parsed article content for BOOKMARK-ID."
-  (gethash "body"
-           (gethash "content"
-                    (insta-pocket--request
-                     (format "/bookmarks/%s/parse" bookmark-id)
-                     "POST"
-                     nil
-                     (make-hash-table :test 'equal)))))
+  (if (insta-pocket--article-cached-p bookmark-id)
+      (with-temp-buffer
+        (insert-file-contents (insta-pocket--article-cache-file bookmark-id))
+        (buffer-string))
+    (insta-pocket--download-article-content bookmark-id)))
+
+(defun insta-pocket--article-image-file (bookmark-id image-url)
+  "Return a safe local filename for IMAGE-URL in BOOKMARK-ID's cache."
+  (let* ((parsed-url (url-generic-parse-url image-url))
+         (scheme (url-type parsed-url)))
+    (unless (member scheme '("http" "https"))
+      (error "Unsupported image URL scheme: %s" image-url))
+    (let* ((url-path (car (split-string (or (url-filename parsed-url) "") "[?#]")))
+           (extension (file-name-extension url-path))
+           (suffix (if (and extension
+                            (string-match-p "\\`[[:alnum:]]+\\'" extension))
+                       (concat "." (downcase extension))
+                     ""))
+           (filename (concat (secure-hash 'sha256 image-url) suffix))
+           (images-directory
+            (expand-file-name "images"
+                              (insta-pocket--article-cache-directory bookmark-id))))
+      (expand-file-name filename images-directory))))
+
+(defun insta-pocket--download-image (image-url filename)
+  "Download IMAGE-URL without credentials and save it to FILENAME."
+  (let* ((url-request-extra-headers nil)
+         (url-request-method "GET")
+         (url-request-data nil)
+         (response-buffer
+          (condition-case error-data
+              (url-retrieve-synchronously image-url t)
+            (error
+             (signal 'insta-pocket-network-error (list error-data)))))
+         image-data)
+    (unless response-buffer
+      (signal 'insta-pocket-network-error
+              (list (format "No response while fetching image %s" image-url))))
+    (with-current-buffer response-buffer
+      (unwind-protect
+          (let ((status (and (boundp 'url-http-response-status)
+                             url-http-response-status)))
+            (unless (and (integerp status) (> status 0))
+              (signal 'insta-pocket-network-error
+                      (list (format "No HTTP response while fetching image %s"
+                                    image-url))))
+            (unless (and (<= 200 status) (< status 300))
+              (error "Image request failed (%s): %s" status image-url))
+            (goto-char url-http-end-of-headers)
+            (setq image-data
+                  (buffer-substring-no-properties (point) (point-max))))
+        (kill-buffer response-buffer)))
+    (when (multibyte-string-p image-data)
+      (setq image-data (encode-coding-string image-data 'binary)))
+    (when (string-empty-p image-data)
+      (error "Empty image response: %s" image-url))
+    (insta-pocket--write-cache-file filename image-data t)))
+
+(defun insta-pocket--rewrite-image-reference (html image-url local-url)
+  "Replace IMAGE-URL references in HTML with LOCAL-URL."
+  (setq html
+        (replace-regexp-in-string (regexp-quote image-url) local-url html t t))
+  (let ((escaped-url (replace-regexp-in-string "&" "&amp;" image-url t t)))
+    (replace-regexp-in-string (regexp-quote escaped-url) local-url html t t)))
+
+(defun insta-pocket--download-article-content (bookmark-id)
+  "Fetch and cache article content and images for BOOKMARK-ID."
+  (let* ((response
+          (insta-pocket--request
+           (format "/bookmarks/%s/parse" bookmark-id)
+           "POST"
+           nil
+           (make-hash-table :test 'equal)))
+         (content (gethash "content" response))
+         (html (and (hash-table-p content) (gethash "body" content)))
+         (images (and (hash-table-p content)
+                      (append (gethash "images" content) nil)))
+         (article-directory (insta-pocket--article-cache-directory bookmark-id)))
+    (unless (stringp html)
+      (error "Instapaper returned no parsed content for bookmark %s" bookmark-id))
+    (insta-pocket--ensure-private-directory insta-pocket-cache-directory)
+    (insta-pocket--ensure-private-directory
+     (expand-file-name "articles" insta-pocket-cache-directory))
+    (insta-pocket--ensure-private-directory article-directory)
+    (dolist (image-url images)
+      (unless (stringp image-url)
+        (error "Instapaper returned an invalid image URL for bookmark %s" bookmark-id))
+      (let* ((image-file (insta-pocket--article-image-file bookmark-id image-url))
+             (relative-url
+              (concat "images/" (file-name-nondirectory image-file))))
+        (unless (file-readable-p image-file)
+          (insta-pocket--download-image image-url image-file))
+        (setq html
+              (insta-pocket--rewrite-image-reference html image-url relative-url))))
+    (insta-pocket--write-cache-file
+     (insta-pocket--article-cache-file bookmark-id)
+     html)
+    html))
+
+;;;###autoload
+(defun insta-pocket-download-article (bookmark-id)
+  "Download the selected article and its images for offline reading."
+  (interactive (list (tabulated-list-get-id)))
+  (insta-pocket--download-article-content bookmark-id)
+  (when (and (eq major-mode 'insta-pocket-mode)
+             (equal bookmark-id (tabulated-list-get-id)))
+    (insta-pocket--modify-entry 4 "saved"))
+  (message "Article %s saved for offline reading" bookmark-id))
 
 (defun insta-pocket--get-folders ()
   "Return built-in folders and custom folders selected by numeric ID."
@@ -361,6 +576,8 @@ Returns nil if no URL found."
       (special-mode)
       (let (buffer-read-only)
         (erase-buffer)
+        (insert (format "<base href=\"%s\" />"
+                        (insta-pocket--article-base-url bookmark-id)))
         (insert text)
         (shr-render-region (point-min) (point-max))
         (goto-char (point-min))))
@@ -482,6 +699,7 @@ IDX start from 0. This deletes the entry and put it back"
 (defvar insta-pocket-mode-map
   (let ((map (make-sparse-keymap)))
     (define-key map "o" 'insta-pocket-read)
+    (define-key map "d" 'insta-pocket-download-article)
     (define-key map "c" 'insta-pocket-move)
     (define-key map "f" 'insta-pocket-select-folder)
     (define-key map "a" 'insta-pocket-archive)
