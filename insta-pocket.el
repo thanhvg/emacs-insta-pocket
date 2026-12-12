@@ -94,6 +94,13 @@
   :type 'directory
   :group 'insta-pocket)
 
+(defcustom insta-pocket-image-max-proportion 0.7
+  "Maximum size of images in the reader as a proportion of the window.
+For example, 0.5 limits images to half the window width and height.
+When nil, use `shr-max-image-proportion'."
+  :type '(choice (const :tag "SHR default" nil) (float :tag "Proportion"))
+  :group 'insta-pocket)
+
 (define-error 'insta-pocket-network-error "Instapaper network request failed")
 
 (cl-defstruct (insta-pocket-folder
@@ -204,14 +211,6 @@ When BINARY is non-nil, write without character encoding."
   (expand-file-name "article.html"
                     (insta-pocket--article-cache-directory bookmark-id)))
 
-(defun insta-pocket--article-base-url (bookmark-id)
-  "Return the file URL used to resolve relative links in BOOKMARK-ID."
-  (url-encode-url
-   (concat "file://"
-           (file-name-as-directory
-            (expand-file-name
-             (insta-pocket--article-cache-directory bookmark-id))))))
-
 (defun insta-pocket--article-cached-p (bookmark-id)
   "Return non-nil when BOOKMARK-ID has cached article content."
   (file-readable-p (insta-pocket--article-cache-file bookmark-id)))
@@ -234,7 +233,7 @@ When BINARY is non-nil, write without character encoding."
 (define-derived-mode insta-pocket-mode tabulated-list-mode "Insta Pocket Mode"
   "Major mode for Instat Pocket."
   :interactive nil
-  (setq tabulated-list-format '[("date" 10 t) ("folder" 10 t) ("tags" 10 t) ("starred" 8 t) ("offline" 8 nil) ("title" 10 t)])
+  (setq tabulated-list-format '[("date" 10 t) ("folder" 10 t) ("tags" 10 t) ("starred" 8 t) ("offline" 8 t) ("title" 10 t)])
   (setq tabulated-list-sort-key (cons "date" nil))
   (tabulated-list-init-header)
   (setq tabulated-list-padding 2)
@@ -442,7 +441,10 @@ Checks for required keys and tokens, and initializes the buffer."
                                     image-url))))
             (unless (and (<= 200 status) (< status 300))
               (error "Image request failed (%s): %s" status image-url))
-            (goto-char url-http-end-of-headers)
+            ;; url-http-end-of-headers can leave the blank line's newline in the body.
+            (goto-char (point-min))
+            (unless (re-search-forward "\r?\n\r?\n" nil t)
+              (goto-char url-http-end-of-headers))
             (setq image-data
                   (buffer-substring-no-properties (point) (point-max))))
         (kill-buffer response-buffer)))
@@ -566,6 +568,27 @@ Returns nil if no URL found."
       (read-string prompt nil nil url))))
   (insta-pocket--add-url url))
 
+(defvar insta-pocket--rendering-directory nil
+  "Cache directory of the article being rendered.")
+
+(defun insta-pocket--shr-tag-img (dom)
+  "Render DOM, loading cached relative image sources from disk.
+SHR cannot fetch file URLs, so relative sources are read directly."
+  (let* ((src (dom-attr dom 'src))
+         (file (and insta-pocket--rendering-directory
+                    (stringp src)
+                    (string-match-p "\\`images/[^/]+\\'" src)
+                    (expand-file-name src insta-pocket--rendering-directory))))
+    (if (and file (file-readable-p file))
+        (let ((data (with-temp-buffer
+                      (set-buffer-multibyte nil)
+                      (insert-file-contents-literally file)
+                      (buffer-string))))
+          (funcall shr-put-image-function data (dom-attr dom 'alt)
+                   (list :width (shr-string-number (dom-attr dom 'width))
+                         :height (shr-string-number (dom-attr dom 'height)))))
+      (shr-tag-img dom))))
+
 (defun insta-pocket-read (bookmark-id)
   "Read the content of the bookmark identified by BOOKMARK-ID."
   (interactive (list (tabulated-list-get-id)))
@@ -577,16 +600,22 @@ Returns nil if no URL found."
                (equal bookmark-id (tabulated-list-get-id)))
       (insta-pocket--modify-entry 4 "x"))
 
+    ;; Image scaling needs the buffer shown in a window while rendering.
+    (switch-to-buffer buffer)
     (with-current-buffer buffer
       (special-mode)
       (let (buffer-read-only)
         (erase-buffer)
-        (insert (format "<base href=\"%s\" />"
-                        (insta-pocket--article-base-url bookmark-id)))
         (insert text)
-        (shr-render-region (point-min) (point-max))
-        (goto-char (point-min))))
-    (switch-to-buffer buffer)))
+        (let ((insta-pocket--rendering-directory
+               (insta-pocket--article-cache-directory bookmark-id))
+              (shr-max-image-proportion
+               (or insta-pocket-image-max-proportion shr-max-image-proportion))
+              (shr-external-rendering-functions
+               (cons '(img . insta-pocket--shr-tag-img)
+                     shr-external-rendering-functions)))
+          (shr-render-region (point-min) (point-max)))
+        (goto-char (point-min))))))
 
 (defun insta-pocket--archive (bookmark-id)
   "Archive the bookmark identified by BOOKMARK-ID."
