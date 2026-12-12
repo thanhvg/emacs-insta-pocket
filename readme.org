@@ -14,21 +14,17 @@ To install `insta-pocket.el`, you can clone the repository directly from GitHub:
 
 
 * Usage
-To start using the `insta-pocket` package, first register for your own app at https://www.instapaper.com/main/request_oauth_consumer_token
+Generate a personal access token for your account at https://www.instapaper.com/developers/applications:
 
-Once you are approved set those keys
+1. Select your application or create one.
+2. Click “Generate access token”.
+
+Run =M-x insta-pocket-set-access-token= and paste the token when prompted. It is saved to =~/.emacs.d/insta-pocket-token= with owner-only permissions. You can also set it in your Emacs configuration:
 #+begin_src elisp
-(setq insta-pocket-consumer-key "YOUR_CONSUMER_KEY")
-(setq insta-pocket-consumer-secret "YOUR_CONSUMER_SECRET")
+(setq insta-pocket-access-token "YOUR_ACCESS_TOKEN")
 #+end_src
 
-After that, authorize your account by calling:
-#+begin_src elisp
-M-x insta-pocket-authorize
-#+end_src
-You will need to provide your instapaper username and password, the package will not remember or save your account credential. This should be done only once. If successfully, app token and secret will be store at =~/.emacs.d/insta-pocket-tokens.el.=
-
-To launch the `insta-pocket` interface, use:
+Launch the interface with:
 #+begin_src elisp
 M-x insta-pocket
 #+end_src
@@ -60,8 +56,7 @@ dotspacemacs-additional-packages '((insta-pocket :location (recipe
 
 (defun dotspacemacs/user-config ()
   (setq-default
-    insta-pocket-consumer-key "YOUR_CONSUMER_KEY"
-    insta-pocket-consumer-secret "YOUR_CONSUMER_SECRET")
+    insta-pocket-access-token "YOUR_ACCESS_TOKEN")
   (with-eval-after-load 'insta-pocket
     (evil-define-key 'normal insta-pocket-mode-map
         "o" 'insta-pocket-read
@@ -96,7 +91,8 @@ Other commands from [[https://www.gnu.org/software/emacs/manual/html_node/elisp/
 
 * Remarks
 - If possible please consider being instapaper premium user.
-- Number of items is capped at 500 by instapaper, cannot get more.
+- API v2 pagination fetches the complete selected list.
+- Custom folders can be selected or moved to by numeric folder ID; API v2 does not expose a folder-list endpoint in the provided specification.
 * References
 https://www.instapaper.com/api
 
