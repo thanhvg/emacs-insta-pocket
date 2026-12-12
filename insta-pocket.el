@@ -281,7 +281,7 @@ Optionally using cached data if USE-CACHE is non-nil."
                    ,(insta-pocket-folder-title insta-pocket--active-folder)
                    ,(mapconcat (lambda (tags) (gethash "name" tags)) (gethash "tags" it) ",")
                    ,(if (gethash "liked" it) "x" "")
-                   ,(if (insta-pocket--article-cached-p (gethash "id" it)) "saved" "")
+                   ,(if (insta-pocket--article-cached-p (gethash "id" it)) "x" "")
                    (,(gethash "title" it)
                     face link help-echo ,(gethash "url" it))])
                 entries))
@@ -500,7 +500,7 @@ Checks for required keys and tokens, and initializes the buffer."
   (insta-pocket--download-article-content bookmark-id)
   (when (and (eq major-mode 'insta-pocket-mode)
              (equal bookmark-id (tabulated-list-get-id)))
-    (insta-pocket--modify-entry 4 "saved"))
+    (insta-pocket--modify-entry 4 "x"))
   (message "Article %s saved for offline reading" bookmark-id))
 
 (defun insta-pocket--get-folders ()
@@ -569,8 +569,13 @@ Returns nil if no URL found."
 (defun insta-pocket-read (bookmark-id)
   "Read the content of the bookmark identified by BOOKMARK-ID."
   (interactive (list (tabulated-list-get-id)))
-  (let ((text (insta-pocket--get-text bookmark-id)  )
-        (buffer (get-buffer-create "*insta-pocket-read*")))
+  (let* ((was-cached (insta-pocket--article-cached-p bookmark-id))
+         (text (insta-pocket--get-text bookmark-id))
+         (buffer (get-buffer-create "*insta-pocket-read*")))
+    (when (and (not was-cached)
+               (eq major-mode 'insta-pocket-mode)
+               (equal bookmark-id (tabulated-list-get-id)))
+      (insta-pocket--modify-entry 4 "x"))
 
     (with-current-buffer buffer
       (special-mode)
