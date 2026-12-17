@@ -14,6 +14,8 @@ To install `insta-pocket.el`, you can clone the repository directly from GitHub:
 
 
 * Usage
+This version uses the Instapaper API v2. The API v1 version is available in the =v1= branch.
+
 Generate a personal access token for your account at https://www.instapaper.com/developers/applications:
 
 1. Select your application or create one.
