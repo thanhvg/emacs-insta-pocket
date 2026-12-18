@@ -89,6 +89,9 @@ The following key bindings are available in the `insta-pocket-mode`:
 
 Other commands from [[https://www.gnu.org/software/emacs/manual/html_node/elisp/Tabulated-List-Mode.html][tabulated-list-mode]] and [[https://github.com/politza/tablist][tablist]] should work. For example ~tablist-revert~ to refresh.
 
+* Offline mode
+Lists fall back to their last cached contents when Instapaper is unreachable. Star, unstar, archive, unarchive, and move actions update the list and existing caches immediately; network-failed changes, including adds, are queued and retried before each list refresh. Offline-added URLs do not appear as rows until Instapaper assigns them an ID. Cache changes persist across Emacs restarts, while articles still need to be saved with =d= before they can be read offline.
+
 * Features
 - Manage bookmarks: view, add, archive, and organize them in folders.
 - =tabulated-list-mode=.
@@ -99,7 +102,7 @@ Other commands from [[https://www.gnu.org/software/emacs/manual/html_node/elisp/
 - API v2 pagination fetches the complete selected list.
 - Article HTML and API-listed images are cached under =~/.emacs.d/insta-pocket-cache= with owner-only permissions; image references in cached HTML are relative to each article's cache directory. Customize =insta-pocket-cache-directory= to change the location. Cached articles are marked "x" in the list and can be read offline.
 - Set =insta-pocket-image-max-proportion= (e.g. =0.5=) to limit image size in the reader relative to the window; the default uses =shr-max-image-proportion=.
-- The list falls back to the last cached section if the API is unreachable; archive/star/move actions still require a network connection.
+- Failed queued actions that receive an API error are dropped and reported with a warning.
 - Custom folders can be selected or moved to by numeric folder ID; API v2 does not expose a folder-list endpoint in the provided specification.
 * References
 https://www.instapaper.com/api

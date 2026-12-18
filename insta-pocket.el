@@ -188,12 +188,86 @@ When BINARY is non-nil, write without character encoding."
       (when temporary-file
         (delete-file temporary-file)))))
 
-(defun insta-pocket--section-cache-file ()
-  "Return the metadata cache file for the currently selected section."
-  (let* ((section (insta-pocket-folder-section insta-pocket--active-folder))
+(defun insta-pocket--outbox-file ()
+  "Return the path to the persistent action outbox."
+  (expand-file-name "outbox.json" insta-pocket-cache-directory))
+
+(defun insta-pocket--outbox-read ()
+  "Read queued actions from disk, or return nil when there are none."
+  (let ((file (insta-pocket--outbox-file)))
+    (when (file-readable-p file)
+      (with-temp-buffer
+        (insert-file-contents file)
+        (append (insta-pocket--parse-json-buffer) nil)))))
+
+(defun insta-pocket--outbox-write (entries)
+  "Persist queued action ENTRIES, deleting the file when it is empty."
+  (let ((file (insta-pocket--outbox-file)))
+    (if entries
+        (insta-pocket--write-cache-file file (json-encode (vconcat entries)))
+      (when (file-exists-p file)
+        (delete-file file)))))
+
+(defun insta-pocket--request-or-queue (description path &optional method body)
+  "Try the request and queue it with DESCRIPTION only when offline."
+  (condition-case error-data
+      (progn
+        (insta-pocket--request path method nil body)
+        'sent)
+    (insta-pocket-network-error
+     (let ((entry (make-hash-table :test 'equal)))
+       (puthash "description" description entry)
+       (puthash "path" path entry)
+       (puthash "method" method entry)
+       (puthash "body" body entry)
+       (puthash "time" (float-time) entry)
+       (insta-pocket--outbox-write
+        (append (insta-pocket--outbox-read) (list entry)))
+       'queued))))
+
+(defun insta-pocket--outbox-flush ()
+  "Replay queued actions in order, stopping when the network is unavailable.
+Drop API errors and report them together; return the number sent."
+  (let ((entries (insta-pocket--outbox-read))
+        (sent 0)
+        (failed nil)
+        stopped)
+    (while (and entries (not stopped))
+      (let* ((entry (car entries))
+             (description (gethash "description" entry)))
+        (condition-case error-data
+            (progn
+              (insta-pocket--request
+               (gethash "path" entry)
+               (gethash "method" entry)
+               nil
+               (gethash "body" entry))
+              (setq entries (cdr entries)
+                    sent (1+ sent))
+              (insta-pocket--outbox-write entries))
+          (insta-pocket-network-error
+           (setq stopped t))
+          (error
+           (push (format "%s: %s"
+                         description
+                         (error-message-string error-data))
+                 failed)
+           (setq entries (cdr entries))
+           (insta-pocket--outbox-write entries)))))
+    (when failed
+      (display-warning
+       'insta-pocket
+       (concat "Some queued Instapaper actions could not be applied: "
+               (string-join (nreverse failed) "; "))))
+    sent))
+
+(defun insta-pocket--section-cache-file (&optional folder)
+  "Return the metadata cache file for FOLDER or the selected section."
+  (let* ((folder (or folder insta-pocket--active-folder))
+         (section (insta-pocket-folder-section folder))
          (key (if (equal section "folder")
                   (format "folder-%s"
-                          (insta-pocket-folder-folder-id insta-pocket--active-folder))
+                          (insta-pocket-folder-folder-id folder))
                 section)))
     (expand-file-name (format "bookmarks-%s.json" key)
                       insta-pocket-cache-directory)))
@@ -215,20 +289,59 @@ When BINARY is non-nil, write without character encoding."
   "Return non-nil when BOOKMARK-ID has cached article content."
   (file-readable-p (insta-pocket--article-cache-file bookmark-id)))
 
-(defun insta-pocket--read-bookmark-cache ()
-  "Read cached bookmark metadata for the selected section."
-  (let ((file (insta-pocket--section-cache-file)))
+(defun insta-pocket--read-bookmark-cache (&optional folder)
+  "Read cached bookmark metadata for FOLDER or the selected section."
+  (let ((file (insta-pocket--section-cache-file folder)))
     (unless (file-readable-p file)
       (user-error "No cached bookmarks for this list"))
     (with-temp-buffer
       (insert-file-contents file)
       (append (insta-pocket--parse-json-buffer) nil))))
 
-(defun insta-pocket--write-bookmark-cache (bookmarks)
-  "Persist BOOKMARKS as metadata for the selected section."
+(defun insta-pocket--write-bookmark-cache (bookmarks &optional folder)
+  "Persist BOOKMARKS as metadata for FOLDER or the selected section."
   (insta-pocket--write-cache-file
-   (insta-pocket--section-cache-file)
+   (insta-pocket--section-cache-file folder)
    (json-encode (vconcat bookmarks))))
+
+(defun insta-pocket--cache-update (folder function)
+  "Apply FUNCTION to FOLDER's bookmark cache if that cache exists."
+  (let ((file (insta-pocket--section-cache-file folder)))
+    (when (file-readable-p file)
+      (insta-pocket--write-bookmark-cache
+       (funcall function (insta-pocket--read-bookmark-cache folder))
+       folder))))
+
+(defun insta-pocket--cache-remove (folder bookmark-id)
+  "Remove BOOKMARK-ID from FOLDER's cache if it exists."
+  (insta-pocket--cache-update
+   folder
+   (lambda (bookmarks)
+     (seq-remove (lambda (bookmark)
+                   (equal (gethash "id" bookmark) bookmark-id))
+                 bookmarks))))
+
+(defun insta-pocket--cache-add (folder bookmark)
+  "Add BOOKMARK to FOLDER's cache if it exists and is not already present."
+  (insta-pocket--cache-update
+   folder
+   (lambda (bookmarks)
+     (if (seq-some (lambda (existing)
+                     (equal (gethash "id" existing)
+                            (gethash "id" bookmark)))
+                   bookmarks)
+         bookmarks
+       (append bookmarks (list bookmark))))))
+
+(defun insta-pocket--cache-set-liked (folder bookmark-id liked)
+  "Set BOOKMARK-ID's liked state to LIKED in FOLDER's cache."
+  (insta-pocket--cache-update
+   folder
+   (lambda (bookmarks)
+     (dolist (bookmark bookmarks)
+       (when (equal (gethash "id" bookmark) bookmark-id)
+         (puthash "liked" liked bookmark)))
+     bookmarks)))
 
 (define-derived-mode insta-pocket-mode tabulated-list-mode "Insta Pocket Mode"
   "Major mode for Instat Pocket."
@@ -245,9 +358,11 @@ When BINARY is non-nil, write without character encoding."
 (defun insta-pocket--bookmarks-from-api-or-cache ()
   "Fetch bookmarks, falling back to the selected section's cache offline."
   (condition-case error-data
-      (let ((bookmarks (insta-pocket--get-bookmarks)))
-        (insta-pocket--write-bookmark-cache bookmarks)
-        bookmarks)
+      (progn
+        (insta-pocket--outbox-flush)
+        (let ((bookmarks (insta-pocket--get-bookmarks)))
+          (insta-pocket--write-bookmark-cache bookmarks)
+          bookmarks))
     (insta-pocket-network-error
      (let ((file (insta-pocket--section-cache-file)))
        (if (file-readable-p file)
@@ -551,10 +666,15 @@ Returns nil if no URL found."
 
 (defun insta-pocket--add-url (url)
   "Add the specified URL to Insta Pocket."
-  (let ((body (make-hash-table :test 'equal)))
+  (let ((body (make-hash-table :test 'equal))
+        status)
     (puthash "url" url body)
-    (insta-pocket--request "/bookmarks" "POST" nil body)
-    (message "Insta Pocket %s added" url)))
+    (setq status
+          (insta-pocket--request-or-queue
+           (format "add URL %s" url) "/bookmarks" "POST" body))
+    (message "Insta Pocket %s added%s"
+             url (if (eq status 'queued) " (queued, offline)" ""))
+    status))
 
 ;;;###autoload
 (defun insta-pocket-add (url)
@@ -627,20 +747,27 @@ SHR cannot fetch file URLs, so relative sources are read directly."
 
 (defun insta-pocket--star (bookmark-id)
   "Star the bookmark identified by BOOKMARK-ID."
-  (insta-pocket--request (format "/bookmarks/%s/like" bookmark-id) "POST"))
+  (insta-pocket--request-or-queue
+   (format "star %s" bookmark-id)
+   (format "/bookmarks/%s/like" bookmark-id)
+   "POST"))
 
 (defun insta-pocket--unstar (bookmark-id)
   "Unstar the bookmark identified by BOOKMARK-ID."
-  (insta-pocket--request (format "/bookmarks/%s/like" bookmark-id) "DELETE"))
+  (insta-pocket--request-or-queue
+   (format "unstar %s" bookmark-id)
+   (format "/bookmarks/%s/like" bookmark-id)
+   "DELETE"))
 
 (defun insta-pocket--move (bookmark-id folder-id)
   "Move the bookmark.
 Identified by BOOKMARK-ID to the folder identified by FOLDER-ID."
   (let ((body (make-hash-table :test 'equal)))
     (puthash "section" folder-id body)
-    (insta-pocket--request
+    (insta-pocket--request-or-queue
+     (format "move bookmark %s to folder %s" bookmark-id folder-id)
      (format "/bookmarks/%s/move" bookmark-id)
-     "POST" nil body)))
+     "POST" body)))
 
 (defun insta-pocket-move (bookmark-id folder-title)
   "Move the bookmark.
@@ -661,17 +788,22 @@ Identified by BOOKMARK-ID to the folder with the specified FOLDER-TITLE."
 
   (let* ((folder (or (insta-pocket--folder-by-title folder-title)
                      (user-error "Unknown folder: %s" folder-title)))
-         (folder-id (insta-pocket-folder-folder-id folder)))
+         (folder-id (insta-pocket-folder-folder-id folder))
+         (bookmark (gethash bookmark-id insta-pocket--bookmarks))
+         status)
     (unless (or (member folder-id '("home" "archive"))
                 (string-match-p "\\`[0-9]+\\'" folder-id))
       (user-error "This list cannot be used as a move destination"))
-    (insta-pocket--move (number-to-string bookmark-id) folder-id))
-
-  (tabulated-list-delete-entry)
-  (message "Move `%s` to folder %s."
-           (gethash "title" (gethash bookmark-id insta-pocket--bookmarks))
-           folder-title)
-  (remhash bookmark-id insta-pocket--bookmarks))
+    (setq status (insta-pocket--move (number-to-string bookmark-id) folder-id))
+    (insta-pocket--cache-remove insta-pocket--active-folder bookmark-id)
+    (when bookmark
+      (insta-pocket--cache-add folder bookmark))
+    (tabulated-list-delete-entry)
+    (message "Move `%s` to folder %s%s."
+             (and bookmark (gethash "title" bookmark))
+             folder-title
+             (if (eq status 'queued) " (queued, offline)" ""))
+    (remhash bookmark-id insta-pocket--bookmarks)))
 
 (defun insta-pocket--modify-entry (idx val)
   "Modify the column IDX with VAL.
@@ -688,47 +820,69 @@ IDX start from 0. This deletes the entry and put it back"
 (defun insta-pocket-star (bookmark-id)
   "Star the bookmark identified by BOOKMARK-ID."
   (interactive (list (tabulated-list-get-id)))
-  (insta-pocket--star (number-to-string bookmark-id))
-  (let ((bookmark (gethash bookmark-id insta-pocket--bookmarks)))
-    (puthash "liked" t bookmark))
-
-  ;; (insta-pocket--bookmarks-refresh t)
-  ;; (tabulated-list-print t)
-  (insta-pocket--modify-entry 3 "x"))
+  (let ((bookmark (gethash bookmark-id insta-pocket--bookmarks))
+        status)
+    (setq status (insta-pocket--star (number-to-string bookmark-id)))
+    (when bookmark
+      (puthash "liked" t bookmark)
+      (insta-pocket--cache-set-liked insta-pocket--active-folder bookmark-id t)
+      (insta-pocket--cache-add insta-pocket--starred-folder bookmark))
+    (when (eq status 'queued)
+      (message "Star `%s` (queued, offline)."
+               (if bookmark (gethash "title" bookmark) bookmark-id)))
+    (insta-pocket--modify-entry 3 "x")))
 
 (defun insta-pocket-unstar (bookmark-id)
   "Unstar the bookmark identified by BOOKMARK-ID."
   (interactive (list (tabulated-list-get-id)))
-  (insta-pocket--unstar (number-to-string bookmark-id))
-  (let ((bookmark (gethash bookmark-id insta-pocket--bookmarks)))
-    (puthash "liked" nil bookmark))
-  (if (equal insta-pocket--active-folder insta-pocket--starred-folder)
-      (progn
-        (remhash bookmark-id insta-pocket--bookmarks)
-        (tabulated-list-delete-entry))
-    ;; (insta-pocket--bookmarks-refresh t)
-    ;; (tabulated-list-print t)
-    (insta-pocket--modify-entry 3 "")))
+  (let ((bookmark (gethash bookmark-id insta-pocket--bookmarks))
+        status)
+    (setq status (insta-pocket--unstar (number-to-string bookmark-id)))
+    (when bookmark
+      (puthash "liked" nil bookmark)
+      (insta-pocket--cache-set-liked insta-pocket--active-folder bookmark-id nil))
+    (insta-pocket--cache-remove insta-pocket--starred-folder bookmark-id)
+    (when (eq status 'queued)
+      (message "Unstar `%s` (queued, offline)."
+               (if bookmark (gethash "title" bookmark) bookmark-id)))
+    (if (equal insta-pocket--active-folder insta-pocket--starred-folder)
+        (progn
+          (remhash bookmark-id insta-pocket--bookmarks)
+          (insta-pocket--cache-remove insta-pocket--active-folder bookmark-id)
+          (tabulated-list-delete-entry))
+      (insta-pocket--modify-entry 3 ""))))
 
 (defun insta-pocket-archive (bookmark-id)
   "Archive the bookmark identified by BOOKMARK-ID."
   (interactive (list (tabulated-list-get-id)))
   (unless (equal insta-pocket--active-folder insta-pocket--archive-folder)
-    (insta-pocket--archive (number-to-string bookmark-id))
-    (message "Archive `%s`."
-             (gethash "title" (gethash bookmark-id insta-pocket--bookmarks)))
-    (remhash bookmark-id insta-pocket--bookmarks)
-    (tabulated-list-delete-entry)))
+    (let ((bookmark (gethash bookmark-id insta-pocket--bookmarks))
+          status)
+      (setq status (insta-pocket--archive (number-to-string bookmark-id)))
+      (insta-pocket--cache-remove insta-pocket--active-folder bookmark-id)
+      (when bookmark
+        (insta-pocket--cache-add insta-pocket--archive-folder bookmark))
+      (message "Archive `%s`%s."
+               (and bookmark (gethash "title" bookmark))
+               (if (eq status 'queued) " (queued, offline)" ""))
+      (remhash bookmark-id insta-pocket--bookmarks)
+      (tabulated-list-delete-entry))))
 
 (defun insta-pocket-unarchive (bookmark-id)
   "Unarchive the bookmark identified by BOOKMARK-ID."
   (interactive (list (tabulated-list-get-id)))
   (when (equal insta-pocket--active-folder insta-pocket--archive-folder)
-    (message "Unarchive `%s`."
-           (gethash "title" (gethash bookmark-id insta-pocket--bookmarks)))
-    (insta-pocket--unarchive (number-to-string bookmark-id))
-    (remhash bookmark-id insta-pocket--bookmarks)
-    (tabulated-list-delete-entry)))
+    (let ((bookmark (gethash bookmark-id insta-pocket--bookmarks))
+          status)
+      (setq status (insta-pocket--unarchive (number-to-string bookmark-id)))
+      (insta-pocket--cache-remove insta-pocket--active-folder bookmark-id)
+      (when bookmark
+        (insta-pocket--cache-add insta-pocket--unread-folder bookmark))
+      (message "Unarchive `%s`%s."
+               (and bookmark (gethash "title" bookmark))
+               (if (eq status 'queued) " (queued, offline)" ""))
+      (remhash bookmark-id insta-pocket--bookmarks)
+      (tabulated-list-delete-entry))))
 
 (defvar insta-pocket-mode-map
   (let ((map (make-sparse-keymap)))
